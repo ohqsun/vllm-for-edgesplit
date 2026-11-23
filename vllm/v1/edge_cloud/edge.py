@@ -41,10 +41,22 @@ class Edge:
         self.observe = observe or (lambda *a, **kw: None)
         eos = engine.config.model_config.hf_text_config.eos_token_id
         self.eos = set(eos if isinstance(eos, (list, tuple)) else [eos])
+        extra_eos = engine.config.model_config.try_get_generation_config().get("eos_token_id")
+        if extra_eos is not None:
+            self.eos.update(extra_eos if isinstance(extra_eos, list) else [extra_eos])
 
     async def rpc(self, method, *args):
         call = functools.partial(self.engine.rpc, method, *args)
         return (await asyncio.get_running_loop().run_in_executor(self.device_queue, call))[0]
+
+    async def device_step(self, method, unit, *args):
+        def run():
+            start = time.monotonic_ns()
+            value = self.engine.rpc(method, unit, *args)[0]
+            return value, start, time.monotonic_ns()
+        value, start, end = await asyncio.get_running_loop().run_in_executor(self.device_queue, run)
+        self.observe(method, unit=unit, start_ns=start, end_ns=end)
+        return value
 
     async def generate(self, ctx, frontend, peer, req):
         r = req.request
@@ -72,13 +84,14 @@ class Edge:
             self.ledger.begin(unit)
             self.observe("prefix_queue", unit=unit, ns=time.monotonic_ns())
             tables = {s: self.ledger.table(unit, s) for s in path}
-            frames = await self.rpc("edge_prefix", unit, ids, tables)
+            frames = await self.device_step("edge_prefix", unit, ids, tables)
             self.observe("upload", unit=unit, ns=time.monotonic_ns())
             result, pair = await exchange(Message("work", r, work=unit), frames)
             if result.kind != "result" or result.work != unit:
                 raise ValueError("out-of-order cloud result")
             self.observe("tail_queue", unit=unit, ns=time.monotonic_ns())
-            token = await self.rpc("edge_tail", unit, pair, tables[path[-1]], req.temperature, req.seed)
+            token = await self.device_step("edge_tail", unit, pair, tables[path[-1]],
+                                           req.temperature, req.seed)
             self.ledger.finish(unit)
             self.observe("edge_done", unit=unit, ns=time.monotonic_ns(), token=token)
             return token

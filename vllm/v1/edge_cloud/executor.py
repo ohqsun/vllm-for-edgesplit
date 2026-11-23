@@ -40,8 +40,11 @@ class SegmentExecutor:
         if entries is None and layout.graph_sizes:
             try:
                 supported = self.rpc("graph_candidates")
-                self.graph_keys = set.intersection(*(set(keys) for keys in supported))
-                self.rpc("capture_graphs", sorted(self.graph_keys))
+                common = set.intersection(*(set(keys) for keys in supported))
+                for key in sorted(common):
+                    if all(self.rpc("graph_room", key)):
+                        self.rpc("capture_graphs", [key])
+                        self.graph_keys.add(key)
             except BaseException:
                 self.close()
                 raise

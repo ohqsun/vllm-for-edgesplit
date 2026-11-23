@@ -13,6 +13,7 @@ from vllm.config import set_current_vllm_config
 from vllm.distributed import get_tp_group
 from vllm.v1.sample.ops.topk_topp_sampler import random_sample
 from vllm.v1.worker.gpu_worker import init_worker_distributed_environment
+from vllm.v1.worker.gpu.attn_utils import get_kv_cache_spec
 from vllm.v1.worker.worker_base import WorkerBase
 from vllm.v1.worker.workspace import init_workspace_manager
 
@@ -39,6 +40,7 @@ class Running:
     refs: tuple
     slot: int
     mode: str = "eager"
+    graph_copies: tuple = ()
 
 
 class SegmentWorker(WorkerBase):
@@ -62,6 +64,27 @@ class SegmentWorker(WorkerBase):
         self.dtype = self.model_config.dtype
         with set_current_vllm_config(self.vllm_config):
             self.model = load_partition(self.vllm_config, layout, self.stages, self.device)
+            hf = self.model.config
+            tp = self.parallel_config.tensor_parallel_size
+            rows = layout.tokens[-1]
+            row_bytes = self.width * self.dtype.itemsize
+            table_width = (layout.max_model_len + layout.block_size - 1) // layout.block_size
+            # Room for both boundary tensors of every outstanding output, each
+            # action's position/slot/table metadata, and the peak dense Qwen3
+            # projections. Weights, native attention workspaces, graphs and the
+            # physical KV pool are reflected separately in available device memory.
+            intermediate = (hf.intermediate_size + tp - 1) // tp
+            self.workspace_reserve = (
+                layout.inflight * (2 * rows * row_bytes + rows * 32
+                                   + layout.sequences[-1] * table_width * 4)
+                + rows * (8 * self.width + 3 * intermediate) * self.dtype.itemsize
+            )
+            required = sum(s.page_size_bytes * layout.blocks for s in
+                           get_kv_cache_spec(self.vllm_config).values())
+            required += layout.inflight * 2 * rows * row_bytes
+            if required > self.capacity():
+                raise ValueError("configured KV pool and in-flight buffers exceed rank memory")
+            self.cache_config.num_gpu_blocks = layout.blocks
             self.attn = {s: SegmentAttention(self.vllm_config, self.model, layout, s,
                                              self.device) for s in self.stages}
         self.scratch = torch.empty(
@@ -89,7 +112,7 @@ class SegmentWorker(WorkerBase):
     def capacity(self):
         free, total = torch.cuda.mem_get_info(self.device)
         spare = int(total * (1 - self.cache_config.gpu_memory_utilization))
-        return max(0, free - spare)
+        return max(0, free - spare - self.workspace_reserve)
 
     def hardware(self):
         return (torch.cuda.get_device_name(self.device),
@@ -173,6 +196,12 @@ class SegmentWorker(WorkerBase):
     def graph_candidates(self):
         return self.graphs.candidates()
 
+    def graph_room(self, key):
+        _, size = key
+        table_width = (self.layout.max_model_len + self.layout.block_size - 1) // self.layout.block_size
+        io_bytes = size * (4 * self.width * self.dtype.itemsize + 4 * table_width + 32)
+        return self.capacity() >= io_bytes
+
     @torch.inference_mode()
     def capture_graphs(self, keys):
         with set_current_vllm_config(self.vllm_config):
@@ -204,7 +233,7 @@ class SegmentWorker(WorkerBase):
                 target[1, offset:offset + size].copy_(residual)
                 offset += size
             packed.record()
-            output, mode = self._cloud_forward(action, batch, target[0], target[1])
+            output, mode, graph_copies = self._cloud_forward(action, batch, target[0], target[1])
             end.record()
         host = None
         safe = end
@@ -214,9 +243,10 @@ class SegmentWorker(WorkerBase):
             with torch.cuda.stream(self.download):
                 self.download.wait_event(end)
                 host = self._to_host(output)
-                safe = self.download.record_event()
+                safe = event()
+                safe.record()
         self.running[action.cycle, action.stage] = Running(
-            start, packed, end, safe, host, (batch, chunks, output), slot, mode
+            start, packed, end, safe, host, (batch, chunks, output), slot, mode, graph_copies
         )
 
     def poll(self, keys):
@@ -227,8 +257,10 @@ class SegmentWorker(WorkerBase):
         self.free_slots.append(item.slot)
         return {
             "s_ns": self.clock(item.start), "e_ns": self.clock(item.end),
+            "f_ns": self.clock(item.safe),
             "gpu_ms": item.start.elapsed_time(item.end),
             "layout_ms": item.start.elapsed_time(item.packed),
+            "graph_staging_ms": sum(a.elapsed_time(b) for a, b in item.graph_copies),
             "clock_error_ns": self.anchor_error_ns, "mode": item.mode,
             "frames": self.frames(item.host) if item.host is not None else None,
         }
@@ -256,11 +288,11 @@ class SegmentWorker(WorkerBase):
                 self.compute.synchronize()
                 return None
             logits = self.model.last_logits(hidden[-1:], residual[-1:])
-            if return_logits:
-                return logits.float().cpu()
             if temperature == 0:
-                return logits.argmax(dim=-1).item()
-            if unit.request not in self.generators:
-                self.generators[unit.request] = torch.Generator(device=self.device).manual_seed(seed)
-            probs = (logits.float() / temperature).softmax(dim=-1)
-            return random_sample(probs, {0: self.generators[unit.request]}).item()
+                token = logits.argmax(dim=-1).item()
+            else:
+                if unit.request not in self.generators:
+                    self.generators[unit.request] = torch.Generator(device=self.device).manual_seed(seed)
+                probs = (logits.float() / temperature).softmax(dim=-1)
+                token = random_sample(probs, {0: self.generators[unit.request]}).item()
+            return (token, logits.float().cpu().tolist()) if return_logits else token

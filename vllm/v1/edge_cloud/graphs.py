@@ -66,11 +66,13 @@ class DecodeGraphs:
         size, mode = select_graph(action.stage, action.members, self.graphs)
         if size is None:
             return self.worker.attn[action.stage].forward(
-                self.worker.model, batch, hidden, residual), mode
+                self.worker.model, batch, hidden, residual), mode, ()
         cap = self.graphs[action.stage, size]
         n = action.rows
         # The Triton single-token path has fixed query offsets. Its remaining
         # data-dependent fields are these four tensors and the input pair.
+        before, staged, replayed, saved = (torch.cuda.Event(enable_timing=True) for _ in range(4))
+        before.record()
         for name, pad in (("positions", 0), ("lengths", 1), ("slots", -1), ("tables", 0)):
             target = getattr(cap.batch, name)
             target[:n].copy_(getattr(batch, name))
@@ -78,6 +80,10 @@ class DecodeGraphs:
         cap.inputs[0, :n].copy_(hidden)
         cap.inputs[1, :n].copy_(residual)
         cap.inputs[:, n:].zero_()
+        staged.record()
         cap.graph.replay()
+        replayed.record()
         # Another cycle may replay this graph while rank zero is downloading B.
-        return tuple(t[:n].clone() for t in cap.outputs), mode
+        outputs = tuple(t[:n].clone() for t in cap.outputs)
+        saved.record()
+        return outputs, mode, ((before, staged), (replayed, saved))

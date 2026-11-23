@@ -102,6 +102,7 @@ class Cloud:
         check_frames(frames, unit.count, self.row_bytes, 1)
         self.plan.check_singleton(unit)
         self.ledger.begin(unit)
+        self.observe("ingress", unit=unit, received_ns=time.monotonic_ns())
         self.engine.rpc("put_input", unit, frames)
         self.uploads[r] = unit
 
@@ -150,8 +151,9 @@ class Cloud:
                 del report["frames"]
             start = min(r["s_ns"] for r in reports)
             end = max(r["e_ns"] for r in reports)
+            available = max(r["f_ns"] for r in reports)
             self.observe("completed", action=action, ranks=reports, s_ns=start, e_ns=end,
-                         f_ns=end, gpu_ms=(end - start) / 1e6, omega_ns=time.monotonic_ns(),
+                         f_ns=available, gpu_ms=(end - start) / 1e6, omega_ns=time.monotonic_ns(),
                          layout_bytes=2 * action.rows * self.row_bytes)
             if action.stage != self.layout.b:
                 continue
@@ -166,6 +168,7 @@ class Cloud:
                 else:
                     sock.send_multipart([self.sessions[r].peer,
                                          *pack(Message("result", r, work=unit), pair)])
+                    self.observe("egress", unit=unit, sent_ns=time.monotonic_ns())
 
     def serve(self, endpoint):
         ctx = zmq.Context()

@@ -4260,6 +4260,9 @@ class GPUModelRunner(
         # When spec decode is enabled, defer connector finalization
         # (wait_for_save + clear metadata) until after draft model runs.
         defer_kv_connector_finalize = self.speculative_config is not None
+        timing = getattr(self, "edge_cloud_timing", None)
+        if timing is not None:
+            timing.begin(scheduler_output)
         with (
             set_forward_context(
                 attn_metadata,
@@ -4344,6 +4347,8 @@ class GPUModelRunner(
                 assert broadcasted is not None
                 logits = broadcasted["logits"]
 
+        if timing is not None:
+            timing.mark("forward_end")
         self.execute_model_state = ExecuteModelState(
             scheduler_output,
             logits,
@@ -4417,7 +4422,12 @@ class GPUModelRunner(
             )
 
         with record_function_or_nullcontext("gpu_model_runner: sample"):
+            timing = getattr(self, "edge_cloud_timing", None)
+            if timing is not None and timing.active:
+                timing.mark("sample_start")
             sampler_output = self._sample(logits, spec_decode_metadata)
+            if timing is not None and timing.active:
+                timing.finish()
 
         self._update_states_after_model_execute(
             sampler_output.sampled_token_ids, scheduler_output

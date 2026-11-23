@@ -77,9 +77,17 @@ class FixedAB:
         return True
 
     def _limits(self, stage: int, batch: Batch) -> bool:
-        return (len(batch) <= self.layout.sequences[stage]
-                and sum(u.count for u in batch) <= self.layout.tokens[stage]
-                and (self.reserved is None or all(self.reserved(u, stage) for u in batch)))
+        if len(batch) > self.layout.sequences[stage]:
+            return self._blocked(stage, "sequence_limit")
+        if sum(u.count for u in batch) > self.layout.tokens[stage]:
+            return self._blocked(stage, "token_limit")
+        if self.reserved is not None and not all(self.reserved(u, stage) for u in batch):
+            return self._blocked(stage, "kv_reservation")
+        return True
+
+    def _blocked(self, stage: int, reason: str) -> bool:
+        self.last_decision["blocked_by"] = {"stage": stage, "reason": reason}
+        return False
 
     def _cost(self, stage: int, batch: Batch) -> float:
         try:
@@ -90,21 +98,23 @@ class FixedAB:
 
     def _b_fits(self, batch: Batch) -> bool:
         b = self.layout.b
-        return self._limits(b, batch) and (
-            self.layout.gamma_b_ms is None or self._cost(b, batch) <= self.layout.gamma_b_ms
-        )
+        if not self._limits(b, batch):
+            return False
+        if self.layout.gamma_b_ms is not None and self._cost(b, batch) > self.layout.gamma_b_ms:
+            return self._blocked(b, "b_duration_limit")
+        return True
 
     def _fits(self, chain: Chain, members: Batch) -> bool:
         b = self.layout.b
         if sum(u.count for u in members) > self.layout.tokens[b] - chain.reserved_tokens:
-            return False
+            return self._blocked(b, "deep_entry_reservation")
         remaining = range(chain.stage, b)
         if not all(self._limits(s, members) for s in remaining):
             return False
         if self.layout.gamma_a_ms is not None:
             cost = chain.frozen_a_ms + sum(self._cost(s, members) for s in remaining)
             if cost > self.layout.gamma_a_ms:
-                return False
+                return self._blocked(chain.stage, "a_duration_limit")
         return self._b_fits(members + chain.protected)
 
     def _start(self) -> Chain | None:
@@ -131,6 +141,7 @@ class FixedAB:
         chain = self.chain or self._start()
         if chain is None:
             return None
+        self.last_decision.clear()
         stage, members = chain.stage, chain.members
         inherited = len(members)
         queue = self.queues[stage]

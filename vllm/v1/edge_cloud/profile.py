@@ -16,11 +16,11 @@ from .scheduler import MissingEstimate
 
 def identity(engine, key):
     layout = engine.layout
-    return msgspec.to_builtins({
+    return json.loads(msgspec.json.encode({
         "format": 1, "checkpoint": key, "tp": engine.tp, "hardware": engine.rpc("hardware"),
         "backend": "TRITON_ATTN", "block_size": layout.block_size,
         "max_model_len": layout.max_model_len, "graphs": sorted(engine.graph_keys),
-    })
+    }))
 
 
 def context_bucket(unit, max_len):
