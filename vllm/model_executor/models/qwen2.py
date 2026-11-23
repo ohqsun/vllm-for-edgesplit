@@ -329,6 +329,8 @@ class Qwen2Model(nn.Module, EagleModelMixin):
         vllm_config: VllmConfig,
         prefix: str = "",
         decoder_layer_type: type[nn.Module] = Qwen2DecoderLayer,
+        owned_layers: frozenset[int] | None = None,
+        edge_io: bool | None = None,
     ):
         super().__init__()
 
@@ -352,9 +354,13 @@ class Qwen2Model(nn.Module, EagleModelMixin):
         self.quant_config = quant_config
         self.vocab_size = config.vocab_size
 
-        if get_pp_group().is_first_rank or (
+        owns_embedding = get_pp_group().is_first_rank or (
             config.tie_word_embeddings and get_pp_group().is_last_rank
-        ):
+        )
+        owns_norm = get_pp_group().is_last_rank
+        if edge_io is not None:
+            owns_embedding = owns_norm = edge_io
+        if owns_embedding:
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
@@ -364,21 +370,26 @@ class Qwen2Model(nn.Module, EagleModelMixin):
         else:
             self.embed_tokens = PPMissingLayer()
 
-        self.start_layer, self.end_layer, self.layers = make_layers(
-            config.num_hidden_layers,
-            lambda prefix: decoder_layer_type(
+        def make_decoder(prefix: str) -> nn.Module:
+            if owned_layers is not None and extract_layer_index(prefix) not in owned_layers:
+                return PPMissingLayer()
+            return decoder_layer_type(
                 config=config,
                 cache_config=cache_config,
                 quant_config=quant_config,
                 prefix=prefix,
-            ),
+            )
+
+        self.start_layer, self.end_layer, self.layers = make_layers(
+            config.num_hidden_layers,
+            make_decoder,
             prefix=f"{prefix}.layers",
         )
 
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
             ["hidden_states", "residual"], config.hidden_size
         )
-        if get_pp_group().is_last_rank:
+        if owns_norm:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:
             self.norm = PPMissingLayer()
