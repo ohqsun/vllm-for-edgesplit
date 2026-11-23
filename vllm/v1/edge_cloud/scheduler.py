@@ -15,6 +15,10 @@ Estimate = Callable[[int, Batch], float]
 Reservation = Callable[[Work, int], bool]
 
 
+class MissingEstimate(ValueError):
+    """No measurements cover the proposed device action."""
+
+
 @dataclass
 class Chain:
     stage: int
@@ -37,6 +41,20 @@ class FixedAB:
         self.queued: set[str] = set()
         self.cycle = 0
         self.chain: Chain | None = None
+        self.last_decision = {}
+
+    def check_singleton(self, unit: Work) -> None:
+        if self.estimate is None:
+            return
+        b = self.layout.b
+        if self.layout.gamma_a_ms is not None:
+            ms = sum(self.estimate(s, (unit,)) for s in range(unit.entry, b))
+            if ms > self.layout.gamma_a_ms:
+                raise ValueError(f"even the singleton A chain requires {ms:g} ms")
+        if self.layout.gamma_b_ms is not None:
+            ms = self.estimate(b, (unit,))
+            if ms > self.layout.gamma_b_ms:
+                raise ValueError(f"even singleton B requires {ms:g} ms")
 
     def offer(self, unit: Work, ready_ns: int):
         if not 0 <= unit.entry <= self.layout.b or unit.request in self.queued:
@@ -64,7 +82,11 @@ class FixedAB:
                 and (self.reserved is None or all(self.reserved(u, stage) for u in batch)))
 
     def _cost(self, stage: int, batch: Batch) -> float:
-        return self.estimate(stage, batch) if self.estimate else 0.0
+        try:
+            return self.estimate(stage, batch) if self.estimate else 0.0
+        except MissingEstimate as exc:
+            self.last_decision["missing_estimate"] = str(exc)
+            return float("inf")
 
     def _b_fits(self, batch: Batch) -> bool:
         b = self.layout.b
@@ -105,6 +127,7 @@ class FixedAB:
         return Chain(b, protected=protected) if protected else None
 
     def next_action(self) -> Action | None:
+        self.last_decision = {}
         chain = self.chain or self._start()
         if chain is None:
             return None
@@ -128,6 +151,9 @@ class FixedAB:
             self.queued.remove(unit.request)
             members = trial
         action = Action(self.cycle, stage, members, inherited)
+        self.last_decision.update(reserved_tokens=chain.reserved_tokens,
+                                  protected=[u.request for u in chain.protected],
+                                  waiting_head=queue[0][2].request if queue else None)
         if stage == self.layout.b:
             self.chain = None
             self.cycle += 1

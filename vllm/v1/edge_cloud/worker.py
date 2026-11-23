@@ -91,6 +91,36 @@ class SegmentWorker(WorkerBase):
         spare = int(total * (1 - self.cache_config.gpu_memory_utilization))
         return max(0, free - spare)
 
+    def hardware(self):
+        return (torch.cuda.get_device_name(self.device),
+                torch.cuda.get_device_capability(self.device), torch.version.cuda,
+                str(torch.__version__))
+
+    @torch.inference_mode()
+    def profile_action(self, action, tables):
+        """Seed representative device inputs on an isolated calibration executor."""
+        chunks = []
+        if action.inherited:
+            chunks.append((None, sum(u.count for u in action.members[:action.inherited])))
+        chunks.extend((u.request, u.count) for u in action.members[action.inherited:])
+        with torch.cuda.stream(self.compute):
+            for request, rows in chunks:
+                pair = tuple(torch.zeros((rows, self.width), device=self.device,
+                                         dtype=self.dtype) for _ in range(2))
+                ready = event()
+                ready.record()
+                if request is None:
+                    self.carry[action.cycle] = (pair, ready)
+                else:
+                    self.inputs[request] = (pair, ready)
+        self.launch(action, tables)
+        key = (action.cycle, action.stage)
+        self.running[key].safe.synchronize()
+        report = self.retire(key)
+        report.pop("frames")
+        self.carry.pop(action.cycle, None)
+        return report
+
     def _from_wire(self, raw, count):
         data = torch.frombuffer(bytearray(raw), dtype=torch.uint8)
         return data.view(self.dtype).reshape(count, self.width).pin_memory().to(

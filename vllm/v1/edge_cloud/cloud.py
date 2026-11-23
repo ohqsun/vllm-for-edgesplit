@@ -36,6 +36,7 @@ class Cloud:
         self.uploads = {}
         self.inflight: dict[tuple[int, int], Action] = {}
         self.cancelled: set[str] = set()
+        self.history_ready = {}
 
     def reserved(self, unit, stage):
         session = self.ledger.sessions[unit.request]
@@ -65,6 +66,7 @@ class Cloud:
                 continue
             if self.ledger.open(request, msg.entry, msg.length, path):
                 self.sessions[request] = self.waiting.pop(request)
+                self.history_ready[request] = time.monotonic_ns()
                 used += admission.ingress_bytes
                 sock.send_multipart([admission.peer, *pack(Message("accepted", request))])
 
@@ -72,6 +74,7 @@ class Cloud:
         self.engine.rpc("drop_input", request)
         self.ledger.release(request)
         self.sessions.pop(request, None)
+        self.history_ready.pop(request, None)
         self.cancelled.discard(request)
 
     def receive(self, sock, peer, msg, frames):
@@ -97,6 +100,7 @@ class Cloud:
         if unit.entry != self.ledger.sessions[r].entry or unit.count > self.layout.tokens[unit.entry]:
             raise ValueError("work exceeds entry budget")
         check_frames(frames, unit.count, self.row_bytes, 1)
+        self.plan.check_singleton(unit)
         self.ledger.begin(unit)
         self.engine.rpc("put_input", unit, frames)
         self.uploads[r] = unit
@@ -108,9 +112,11 @@ class Cloud:
         for r in list(self.uploads):
             if all(r in rank for rank in ranks):
                 unit = self.uploads.pop(r)
-                ready_ns = max(rank[r] for rank in ranks)
+                activation_ns = max(rank[r] for rank in ranks)
+                ready_ns = max(self.history_ready[r], activation_ns)
                 self.plan.offer(unit, ready_ns)
-                self.observe("ready", unit=unit, ready_ns=ready_ns,
+                self.observe("ready", unit=unit, ready_ns=ready_ns, activation_ns=activation_ns,
+                             kv_ns=self.history_ready[r],
                              enq_ns=time.monotonic_ns())
 
     def dispatch(self):
@@ -127,7 +133,7 @@ class Cloud:
         self.inflight[action.cycle, action.stage] = action
         self.observe("plan", action=action, prep_ns=prep_ns, freeze_ns=frozen,
                      v_ns=submitted, pick_ns=frozen,
-                     kv_pages=sum(len(t) for t in tables))
+                     kv_pages=sum(len(t) for t in tables), **self.plan.last_decision)
 
     def retire(self, sock):
         if not self.inflight:
@@ -142,7 +148,11 @@ class Cloud:
             frames = reports[0]["frames"]
             for report in reports:
                 del report["frames"]
-            self.observe("completed", action=action, ranks=reports, omega_ns=time.monotonic_ns())
+            start = min(r["s_ns"] for r in reports)
+            end = max(r["e_ns"] for r in reports)
+            self.observe("completed", action=action, ranks=reports, s_ns=start, e_ns=end,
+                         f_ns=end, gpu_ms=(end - start) / 1e6, omega_ns=time.monotonic_ns(),
+                         layout_bytes=2 * action.rows * self.row_bytes)
             if action.stage != self.layout.b:
                 continue
             counts = [u.count for u in action.members]
@@ -150,6 +160,7 @@ class Cloud:
                                   strict=True):
                 r = unit.request
                 self.ledger.finish(unit)
+                self.history_ready[r] = end
                 if r in self.cancelled:
                     self.release(r)
                 else:

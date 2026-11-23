@@ -16,15 +16,24 @@ class EdgeCloudCommand(CLISubcommand):
         roles = parser.add_subparsers(dest="role", required=True)
         cloud = roles.add_parser("cloud", help="Launch the shared multi-entry executor")
         edge = roles.add_parser("edge", help="Serve generations on one CUDA edge")
-        for role in (cloud, edge):
+        profile = roles.add_parser("profile", help="Calibrate segment costs on the target TP group")
+        for role in (cloud, edge, profile):
             role.add_argument("--layout", required=True, help="Path to the Layout JSON configuration")
             role.add_argument("--model", default="Qwen/Qwen3-0.6B")
             role.add_argument("--revision")
             role.add_argument("--model-id", help="Shared checkpoint identity for local model paths")
             role.add_argument("--dtype", default="bfloat16", choices=["float16", "bfloat16"])
             role.add_argument("--gpu-memory-utilization", type=float, default=0.9)
+        for role in (edge, cloud):
             role.add_argument("--bind", required=True, help="ZeroMQ TCP bind endpoint")
-        cloud.add_argument("--tensor-parallel-size", type=int, default=1)
+            role.add_argument("--events", help="Write per-unit and device events as JSONL")
+        for role in (cloud, profile):
+            role.add_argument("--tensor-parallel-size", type=int, default=1)
+        cloud.add_argument("--cost-profile", help="Measured costs from the profile command")
+        profile.add_argument("--output", required=True, help="Destination cost-table JSON")
+        profile.add_argument("--shapes", help="JSONL of {stage, members: [{phase, count, start}]} or plan events")
+        profile.add_argument("--warmup", type=int, default=2)
+        profile.add_argument("--repeat", type=int, default=5)
         edge.add_argument("--cloud", required=True, help="Cloud TCP endpoint")
         edge.add_argument("--cuts", type=int, nargs="+", required=True,
                           help="Supported prefix depths (counts of completed layers)")
@@ -34,6 +43,8 @@ class EdgeCloudCommand(CLISubcommand):
     @staticmethod
     def cmd(args):
         from vllm.v1.edge_cloud.executor import SegmentExecutor
+        from vllm.v1.edge_cloud.metrics import EventLog
+        from vllm.v1.edge_cloud.profile import Costs, calibrate
         from vllm.v1.edge_cloud.protocol import Layout
         from vllm.v1.edge_cloud.transport import checkpoint_key
 
@@ -44,13 +55,18 @@ class EdgeCloudCommand(CLISubcommand):
                                  args.dtype, args.revision, args.gpu_memory_utilization)
         try:
             key = checkpoint_key(engine, args.model_id or args.model)
-            if args.role == "cloud":
-                from vllm.v1.edge_cloud.cloud import Cloud
-                Cloud(engine, key).serve(args.bind)
-            else:
-                from vllm.v1.edge_cloud.edge import Edge
-                edge = Edge(engine, key, entries, args.cloud, args.prefill_chunk)
-                asyncio.run(edge.serve(args.bind))
+            if args.role == "profile":
+                calibrate(engine, key, args)
+                return
+            with EventLog(args.events) as observe:
+                if args.role == "cloud":
+                    from vllm.v1.edge_cloud.cloud import Cloud
+                    estimate = Costs.load(args.cost_profile, engine, key) if args.cost_profile else None
+                    Cloud(engine, key, estimate, observe).serve(args.bind)
+                else:
+                    from vllm.v1.edge_cloud.edge import Edge
+                    edge = Edge(engine, key, entries, args.cloud, args.prefill_chunk, observe)
+                    asyncio.run(edge.serve(args.bind))
         finally:
             engine.close()
 
