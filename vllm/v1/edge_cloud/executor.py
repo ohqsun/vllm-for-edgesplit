@@ -36,6 +36,15 @@ class SegmentExecutor:
         self.engine = Executor.get_class(self.config)(self.config)
         self.layout = layout
         self.tp = tp
+        self.graph_keys = set()
+        if entries is None and layout.graph_sizes:
+            try:
+                supported = self.rpc("graph_candidates")
+                self.graph_keys = set.intersection(*(set(keys) for keys in supported))
+                self.rpc("capture_graphs", sorted(self.graph_keys))
+            except BaseException:
+                self.close()
+                raise
 
     def rpc(self, method, *args):
         return self.engine.collective_rpc(method, args=args)

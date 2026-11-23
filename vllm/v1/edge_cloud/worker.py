@@ -17,6 +17,7 @@ from vllm.v1.worker.worker_base import WorkerBase
 from vllm.v1.worker.workspace import init_workspace_manager
 
 from .device import SegmentAttention
+from .graphs import DecodeGraphs
 from .model import load_partition, local_stages
 from .pages import BatchRows
 from .protocol import Action, Layout, Work
@@ -72,6 +73,7 @@ class SegmentWorker(WorkerBase):
         self.carry = {}
         self.running: dict[tuple[int, int], Running] = {}
         self.generators = {}
+        self.graphs = DecodeGraphs(self)
         self.anchor = event()
         torch.cuda.synchronize(self.device)
         before = time.monotonic_ns()
@@ -136,7 +138,15 @@ class SegmentWorker(WorkerBase):
         return BatchRows.pack(units, tables, self.layout.block_size, width)
 
     def _cloud_forward(self, action, batch, hidden, residual):
-        return self.attn[action.stage].forward(self.model, batch, hidden, residual), "eager"
+        return self.graphs.forward(action, batch, hidden, residual)
+
+    def graph_candidates(self):
+        return self.graphs.candidates()
+
+    @torch.inference_mode()
+    def capture_graphs(self, keys):
+        with set_current_vllm_config(self.vllm_config):
+            self.graphs.capture(keys)
 
     @torch.inference_mode()
     def launch(self, action: Action, tables: Tables):
