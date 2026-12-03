@@ -1,0 +1,11 @@
+{
+  "cuts": [2, 4, 6, 8],
+  "tokens": [4, 6, 8, 10],
+  "sequences": [2, 3, 4, 5],
+  "reserve_tokens": 1,
+  "blocks": 32,
+  "block_size": 16,
+  "max_model_len": 64,
+  "inflight": 2,
+  "frozen_cycle_graph": true
+}

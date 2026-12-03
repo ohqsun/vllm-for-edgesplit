@@ -37,6 +37,12 @@ class SegmentExecutor:
         self.layout = layout
         self.tp = tp
         self.graph_keys = set()
+        if entries is None and layout.frozen_cycle_graph:
+            try:
+                self.rpc("capture_cycle_graphs")
+            except BaseException:
+                self.close()
+                raise
         if entries is None and layout.graph_sizes:
             try:
                 supported = self.rpc("graph_candidates")

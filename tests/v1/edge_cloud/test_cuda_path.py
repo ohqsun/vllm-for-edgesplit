@@ -62,7 +62,10 @@ def role(layout, entries, tp):
         yield rpc
     finally:
         if process.is_alive():
-            parent.send(None)
+            try:
+                parent.send(None)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
         process.join(15)
         if process.is_alive():
             process.terminate()
@@ -70,8 +73,11 @@ def role(layout, entries, tp):
         parent.close()
 
 
-@pytest.mark.parametrize("tp,buckets", [(1, ()), (1, (1, 2, 4)), (2, (1, 2, 4))])
-def test_all_cuts_logits_kv_and_replay(tp, buckets, monkeypatch):
+@pytest.mark.parametrize("tp,buckets,frozen", [
+    (1, (), False), (1, (1, 2, 4), False), (2, (1, 2, 4), False),
+    (1, (), True), (2, (), True),
+])
+def test_all_cuts_logits_kv_and_replay(tp, buckets, frozen, monkeypatch):
     from transformers import AutoModelForCausalLM
 
     if torch.cuda.device_count() < tp:
@@ -81,7 +87,8 @@ def test_all_cuts_logits_kv_and_replay(tp, buckets, monkeypatch):
         CHECKPOINT, dtype=torch.bfloat16, attn_implementation="eager"
     ).cpu().eval()
     layout = Layout((2, 4, 6, 8), (4, 6, 8, 10), (2, 3, 4, 5),
-                    blocks=32, max_model_len=64, graph_sizes=buckets)
+                    blocks=32, max_model_len=64, graph_sizes=buckets,
+                    frozen_cycle_graph=frozen)
     entries = tuple(range(4))
     edge_pages = PageLedger(layout, local_stages(layout, entries))
     cloud_pages = PageLedger(layout, tuple(range(4)))
@@ -91,6 +98,10 @@ def test_all_cuts_logits_kv_and_replay(tp, buckets, monkeypatch):
         assert edge_pages.open(str(i), i, 8, (*range(-1, i), 4))
         assert cloud_pages.open(str(i), i, 8, tuple(range(i, 4)))
     with role(layout, entries, 1) as edge, role(layout, None, tp) as cloud:
+        if frozen:
+            sample = Work("calibration", 0, 0, 0, 1, "decode", True)
+            reports = cloud("profile_cycle_stage", -1, 0, (sample,), ((1,),))
+            assert all(r["mode"] == "graph/cycle" and r["gpu_ms"] > 0 for r in reports)
         for step in range(4):
             units = {}
             for i in entries:
@@ -119,17 +130,27 @@ def test_all_cuts_logits_kv_and_replay(tp, buckets, monkeypatch):
                 while not all(key in rank for rank in cloud("poll", [key])):
                     assert time.monotonic() < limit
                 return cloud("retire", key)
+            planned = [a for a, _ in planner.freeze_cycle()] if frozen else None
+            commands = []
             for s in range(4):
-                a = planner.next_action()
+                a = planned[s] if frozen else planner.next_action()
                 assert a.stage == s
                 assert a.inherited == s
-                if len(pending) == layout.inflight:
+                tables = tuple(cloud_pages.table(u, s) for u in a.members)
+                if frozen and step >= 2:
+                    commands.append((a, tables))
+                elif len(pending) == layout.inflight:
                     retire()
-                cloud("launch", a, tuple(cloud_pages.table(u, s) for u in a.members))
+                if not (frozen and step >= 2):
+                    cloud("launch", a, tables)
                 pending.append((a.cycle, s))
+            if commands:
+                cloud("launch_cycle", tuple(commands))
             while pending:
                 reports = retire()
-            if buckets and step >= 2:
+            if frozen and step >= 2:
+                assert all(r["mode"] == "graph/cycle" for r in reports)
+            elif buckets and step >= 2:
                 assert all(r["mode"] == "graph/4" for r in reports)
             else:
                 assert all(r["mode"].startswith("eager") for r in reports)

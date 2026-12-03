@@ -20,6 +20,8 @@ def identity(engine, key):
         "format": 1, "checkpoint": key, "tp": engine.tp, "hardware": engine.rpc("hardware"),
         "backend": "TRITON_ATTN", "block_size": layout.block_size,
         "max_model_len": layout.max_model_len, "graphs": sorted(engine.graph_keys),
+        **({"cycle_graph_rows": [min(t, s) for t, s in zip(layout.tokens, layout.sequences)]}
+           if layout.frozen_cycle_graph else {}),
     }))
 
 
@@ -118,6 +120,14 @@ def calibrate(engine, key, args):
                 run += 1
                 action = Action(run, stage, members, inherited)
                 reports = engine.rpc("profile_action", action, tuple(tables))
+                if i >= args.warmup:
+                    samples.append((max(r["e_ns"] for r in reports)
+                                    - min(r["s_ns"] for r in reports)) / 1e6)
+        if layout.frozen_cycle_graph and all(u.phase == "decode" for u in members):
+            # A decode prefix can also belong to a mixed (eager) cycle. Cover both.
+            for i in range(args.warmup + args.repeat):
+                run += 1
+                reports = engine.rpc("profile_cycle_stage", run, stage, members, tuple(tables))
                 if i >= args.warmup:
                     samples.append((max(r["e_ns"] for r in reports)
                                     - min(r["s_ns"] for r in reports)) / 1e6)

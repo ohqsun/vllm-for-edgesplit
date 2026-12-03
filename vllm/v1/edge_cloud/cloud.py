@@ -38,6 +38,7 @@ class Cloud:
         self.inflight: dict[tuple[int, int], Action] = {}
         self.cancelled: set[str] = set()
         self.frozen = deque()
+        self.cycle_completion = None
         self.history_ready = {}
 
     def reserved(self, unit, stage):
@@ -158,6 +159,8 @@ class Cloud:
             if fused:
                 issued = time.monotonic_ns()
                 self.engine.rpc("launch_cycle", tuple((a, t) for a, t, *_ in self.frozen))
+                final = planned[-1][0]
+                self.cycle_completion = (final.cycle, final.stage)
                 while self.frozen:
                     self.record_frozen(self.frozen.popleft(), issued, True)
                 return
@@ -177,12 +180,19 @@ class Cloud:
         if not self.inflight:
             return
         keys = list(self.inflight)
-        ranks = self.engine.rpc("poll", keys)
-        for key in keys:
-            if not all(key in rank for rank in ranks):
-                continue
+        if self.cycle_completion is not None:
+            final = self.cycle_completion
+            if not all(final in rank for rank in self.engine.rpc("poll", [final])):
+                return
+            by_rank = self.engine.rpc("retire_cycle", keys)
+            completed = [(key, [rank[i] for rank in by_rank]) for i, key in enumerate(keys)]
+            self.cycle_completion = None
+        else:
+            ranks = self.engine.rpc("poll", keys)
+            completed = [(key, self.engine.rpc("retire", key)) for key in keys
+                         if all(key in rank for rank in ranks)]
+        for key, reports in completed:
             action = self.inflight.pop(key)
-            reports = self.engine.rpc("retire", key)
             frames = reports[0]["frames"]
             for report in reports:
                 del report["frames"]

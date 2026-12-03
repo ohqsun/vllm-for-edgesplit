@@ -52,7 +52,8 @@ class SegmentAttention:
             device, cfg.cache_config.cache_dtype, kernel, cfg,
         )
 
-    def prepare(self, rows: BatchRows, max_context: int | None = None) -> DeviceBatch:
+    def prepare(self, rows: BatchRows, max_context: int | None = None,
+                fixed_fields=None) -> DeviceBatch:
         def upload(values, dtype):
             cpu = torch.tensor(values, dtype=dtype, device="cpu", pin_memory=True)
             return cpu.to(self.device, non_blocking=True)
@@ -60,10 +61,13 @@ class SegmentAttention:
         offsets_cpu = torch.tensor(rows.offsets, dtype=torch.int32, pin_memory=True)
         lengths_cpu = torch.tensor(rows.seq_lens, dtype=torch.int32, pin_memory=True)
         offsets = offsets_cpu.to(self.device, non_blocking=True)
-        lengths = lengths_cpu.to(self.device, non_blocking=True)
-        tables = upload(rows.tables, torch.int32)
-        slots = upload(rows.slots, torch.int64)
-        positions = upload(rows.positions, torch.int64)
+        if fixed_fields is None:
+            lengths = lengths_cpu.to(self.device, non_blocking=True)
+            tables = upload(rows.tables, torch.int32)
+            slots = upload(rows.slots, torch.int64)
+            positions = upload(rows.positions, torch.int64)
+        else:
+            positions, lengths, slots, tables = fixed_fields
         max_query = max(b - a for a, b in zip(rows.offsets, rows.offsets[1:]))
         metadata = build_attn_metadata(
             self.groups, len(rows.seq_lens), len(rows.positions), offsets, offsets_cpu,

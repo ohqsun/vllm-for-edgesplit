@@ -18,6 +18,7 @@ from vllm.v1.worker.worker_base import WorkerBase
 from vllm.v1.worker.workspace import init_workspace_manager
 
 from .device import SegmentAttention
+from .cycle_graph import CycleGraph
 from .graphs import DecodeGraphs
 from .model import load_partition, local_stages
 from .pages import BatchRows
@@ -41,6 +42,7 @@ class Running:
     slot: int
     mode: str = "eager"
     graph_copies: tuple = ()
+    fence: torch.cuda.Event | None = None
 
 
 class SegmentWorker(WorkerBase):
@@ -191,6 +193,9 @@ class SegmentWorker(WorkerBase):
         return BatchRows.pack(units, tables, self.layout.block_size, width)
 
     def _cloud_forward(self, action, batch, hidden, residual):
+        if self.layout.frozen_cycle_graph:
+            output = self.attn[action.stage].forward(self.model, batch, hidden, residual)
+            return output, "eager/frozen", ()
         return self.graphs.forward(action, batch, hidden, residual)
 
     def graph_candidates(self):
@@ -206,6 +211,55 @@ class SegmentWorker(WorkerBase):
     def capture_graphs(self, keys):
         with set_current_vllm_config(self.vllm_config):
             self.graphs.capture(keys)
+
+    @torch.inference_mode()
+    def capture_cycle_graphs(self):
+        with set_current_vllm_config(self.vllm_config):
+            self.cycle_graphs = {first: CycleGraph.capture(self, first)
+                                 for first in range(self.layout.b + 1)}
+        torch.cuda.synchronize(self.device)
+
+    @torch.inference_mode()
+    def profile_cycle_stage(self, cycle, first, members, tables):
+        with torch.cuda.stream(self.compute):
+            for unit in members:
+                pair = tuple(torch.zeros((1, self.width), device=self.device, dtype=self.dtype)
+                             for _ in range(2))
+                self.inputs[unit.request] = (pair, self.compute.record_event())
+        plan = tuple((Action(cycle, s, members, 0 if s == first else len(members)), tables)
+                     for s in range(first, self.layout.b + 1))
+        self.launch_cycle(plan)
+        self.running[cycle, first].fence.synchronize()
+        reports = [self.retire((cycle, a.stage)) for a, _ in plan]
+        reports[0].pop("frames")
+        return reports[0]
+
+    @torch.inference_mode()
+    def launch_cycle(self, plan):
+        cap = self.cycle_graphs[plan[0][0].stage]
+        with torch.cuda.stream(self.compute):
+            prep_start = event()
+            prep_start.record()
+            refs = cap.stage_inputs(self, plan)
+            prep_end = event()
+            prep_end.record()
+            cap.graph.replay()
+            done = self.compute.record_event()
+        host = None
+        if self.rank == 0:
+            with torch.cuda.stream(self.download):
+                self.download.wait_event(done)
+                n = plan[-1][0].rows
+                host = self._to_host(tuple(t[:n] for t in cap.output))
+                done = event()
+                done.record()
+        for (action, _), (start, end) in zip(plan, cap.stamps, strict=True):
+            final = action.stage == self.layout.b
+            self.running[action.cycle, action.stage] = Running(
+                start=start, packed=start, end=end, safe=done if final and host is not None else end,
+                host=host if final else None, refs=tuple(refs) if final else (), slot=-1,
+                mode="graph/cycle", fence=done,
+                graph_copies=((prep_start, prep_end),) if action.stage == plan[0][0].stage else ())
 
     @torch.inference_mode()
     def launch(self, action: Action, tables: Tables):
@@ -250,11 +304,12 @@ class SegmentWorker(WorkerBase):
         )
 
     def poll(self, keys):
-        return [key for key in keys if self.running[key].safe.query()]
+        return [key for key in keys if (self.running[key].fence or self.running[key].safe).query()]
 
     def retire(self, key):
         item = self.running.pop(key)
-        self.free_slots.append(item.slot)
+        if item.slot >= 0:
+            self.free_slots.append(item.slot)
         return {
             "s_ns": self.clock(item.start), "e_ns": self.clock(item.end),
             "f_ns": self.clock(item.safe),
@@ -264,6 +319,9 @@ class SegmentWorker(WorkerBase):
             "clock_error_ns": self.anchor_error_ns, "mode": item.mode,
             "frames": self.frames(item.host) if item.host is not None else None,
         }
+
+    def retire_cycle(self, keys):
+        return [self.retire(key) for key in keys]
 
     @torch.inference_mode()
     def edge_prefix(self, unit: Work, ids, tables):
