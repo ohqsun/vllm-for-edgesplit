@@ -22,8 +22,11 @@ class Layout(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     gamma_a_ms: float | None = None
     gamma_b_ms: float | None = None
     graph_sizes: tuple[int, ...] = ()
+    frozen_cycle_graph: bool = False
 
     def __post_init__(self):
+        if self.frozen_cycle_graph and self.graph_sizes:
+            raise ValueError("choose whole-cycle graphs or per-stage graph sizes")
         if not self.cuts or min(self.cuts) < 1 or any(
             b <= a for a, b in zip(self.cuts, self.cuts[1:])
         ):

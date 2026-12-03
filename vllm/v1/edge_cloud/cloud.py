@@ -4,6 +4,7 @@
 """Single owner of ingress queues, session reservations and the TP command order."""
 
 import time
+from collections import deque
 from dataclasses import dataclass
 
 import msgspec
@@ -36,6 +37,7 @@ class Cloud:
         self.uploads = {}
         self.inflight: dict[tuple[int, int], Action] = {}
         self.cancelled: set[str] = set()
+        self.frozen = deque()
         self.history_ready = {}
 
     def reserved(self, unit, stage):
@@ -121,6 +123,9 @@ class Cloud:
                              enq_ns=time.monotonic_ns())
 
     def dispatch(self):
+        if self.layout.frozen_cycle_graph:
+            self.dispatch_frozen()
+            return
         if len(self.inflight) >= self.layout.inflight:
             return
         prep_ns = time.monotonic_ns()
@@ -135,6 +140,38 @@ class Cloud:
         self.observe("plan", action=action, prep_ns=prep_ns, freeze_ns=frozen,
                      v_ns=submitted, pick_ns=frozen,
                      kv_pages=sum(len(t) for t in tables), **self.plan.last_decision)
+
+    def dispatch_frozen(self):
+        # A captured bank and its timing events stay owned until B has retired on all ranks.
+        if not self.frozen:
+            if self.inflight:
+                return
+            begin = time.monotonic_ns()
+            planned = self.plan.freeze_cycle()
+            if not planned:
+                return
+            freeze = time.monotonic_ns()
+            for a, decision in planned:
+                tables = tuple(self.ledger.table(u, a.stage) for u in a.members)
+                self.frozen.append((a, tables, decision, begin, freeze))
+            fused = all(u.phase == "decode" and u.count == 1 for u in planned[-1][0].members)
+            if fused:
+                issued = time.monotonic_ns()
+                self.engine.rpc("launch_cycle", tuple((a, t) for a, t, *_ in self.frozen))
+                while self.frozen:
+                    self.record_frozen(self.frozen.popleft(), issued, True)
+                return
+        if len(self.inflight) < self.layout.inflight:
+            item = self.frozen.popleft()
+            issued = time.monotonic_ns()
+            self.engine.rpc("launch", item[0], item[1])
+            self.record_frozen(item, issued, False)
+
+    def record_frozen(self, item, issued, graphed):
+        action, tables, decision, begin, freeze = item
+        self.inflight[action.cycle, action.stage] = action
+        self.observe("plan", action=action, prep_ns=begin, freeze_ns=freeze, pick_ns=freeze,
+                     v_ns=issued, cycle_graph=graphed, kv_pages=sum(map(len, tables)), **decision)
 
     def retire(self, sock):
         if not self.inflight:
@@ -176,7 +213,8 @@ class Cloud:
         sock.bind(endpoint)
         try:
             while True:
-                busy = bool(self.inflight or self.uploads or self.plan.queued or self.plan.chain)
+                busy = bool(self.inflight or self.frozen or self.uploads
+                            or self.plan.queued or self.plan.chain)
                 if sock.poll(0 if busy else -1):
                     peer, *wire = sock.recv_multipart()
                     msg = None

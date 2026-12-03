@@ -136,6 +136,17 @@ class FixedAB:
                 return chain
         return Chain(b, protected=protected) if protected else None
 
+    def freeze_cycle(self):
+        """Take one FCFS snapshot on the queue owner, including every downstream admission."""
+        if self.chain is not None:
+            raise RuntimeError("cannot freeze a partially dispatched chain")
+        result = []
+        while (action := self.next_action()) is not None:
+            result.append((action, self.last_decision))
+            if action.stage == self.layout.b:
+                break
+        return result
+
     def next_action(self) -> Action | None:
         self.last_decision = {}
         chain = self.chain or self._start()
